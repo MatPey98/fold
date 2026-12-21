@@ -74,9 +74,11 @@ def _load_insar(filename, chemin, profile, width, nbins=120):
             return None
         # Use profile.l (full shapefile length) as the reversal origin so that
         # InSAR data is co-registered with the topography profile.
-        abscisses = profile.l - abscisses
+        # Same convention as optimize_kinematic.py: y = max(abscisses) - abscisses
+        _amax = np.max(abscisses)
+        abscisses = _amax - abscisses
         centers, median, std = data.insar_statistics(width, nbins=nbins)
-        centers = profile.l - centers
+        centers = _amax - centers
         return abscisses, velocities, centers, median, std
     except Exception as e:
         print(f"Warning: Could not load InSAR data ({filename}): {e}")
@@ -113,6 +115,15 @@ if not _insar_list:
 
 insar_results = [(r, label) for (fname, label) in _insar_list
                  for r in [_load_insar(fname, chemin_insar, profile, width, _nbins)]]
+
+# x range identical to optimize_kinematic.py / plot_model_fit.py: [min(y_insar), max(y_insar)], axis inverted.
+# Override with xlim_km = (xmin, xmax) in the input file (km, along-profile distance).
+_xr = [r[0] for r, _ in insar_results if r is not None]
+if 'xlim_km' in globals():
+    xmin, xmax = float(xlim_km[1]) * 1000., float(xlim_km[0]) * 1000.   # xmin = far end (axis is inverted)
+elif _xr:
+    _y = np.concatenate(_xr)
+    xmin, xmax = np.max(_y), np.min(_y)
 
 # ======================================================================================================================
 # Topography (DEM)
@@ -290,9 +301,10 @@ if abs_seismic is not None and len(abs_seismic) > 0:
         s_leg = 20 + 200 * ((m_leg - mag_min) / (mag_max - mag_min + 1e-9)) ** 2
         ax2.scatter([], [], s=s_leg, color='gray', edgecolor='k',
                     linewidths=0.4, label=f"M {m_leg:.1f}")
-    ax2.legend(loc="upper right", title="Magnitude", fontsize=7, title_fontsize=7)
+    ax2.legend(loc="lower right", title="Magnitude", fontsize=7, title_fontsize=7)
 
-ax2.legend(loc="upper right")
+if abs_seismic is None or len(abs_seismic) == 0:
+    ax2.legend(loc="upper right")
 ax2.grid(True)
 
 # ======================================================================================================================
@@ -320,21 +332,25 @@ else:
 
 ax2.set_ylim(bottom=_bottom_km * 1000, top=_top_km * 1000)
 
-# Cross-section at scale: resize the figure height so the lower panel
-# fits at 1 m horizontal = 1 m vertical (equal aspect).
-_x_range = xmax - xmin                                       # m
-_y_range = (_top_km - _bottom_km) * 1000                    # m
-_fig_w   = fig.get_size_inches()[0]                      # inches
-# ax2 occupies 2/3 of figure height (height_ratios=[1,2]).
-# Required figure height so ax2 box has equal aspect:
-_ax2_w_frac = 0.85   # approximate axes width fraction of figure width
-_ax2_h_frac = 2 / 3  # from height_ratios=[1,2]
-_required_ax2_h = (_fig_w * _ax2_w_frac) * (_y_range / _x_range)  # inches
-_fig_h = max(6., _required_ax2_h / _ax2_h_frac)
-fig.set_size_inches(_fig_w, _fig_h)
+if not globals().get('equal_aspect', False):
+    # Free aspect: x axis spans the full figure width (same x range as the other plots)
+    fig.set_size_inches(8, globals().get('fig_height', 8))   # max ~8 in high: fits a 14-inch MacBook
+else:
+    # Cross-section at scale: resize the figure height so the lower panel
+    # fits at 1 m horizontal = 1 m vertical (equal aspect).
+    _x_range = abs(xmax - xmin)                                    # m
+    _y_range = (_top_km - _bottom_km) * 1000                    # m
+    _fig_w   = fig.get_size_inches()[0]                      # inches
+    # ax2 occupies 2/3 of figure height (height_ratios=[1,2]).
+    # Required figure height so ax2 box has equal aspect:
+    _ax2_w_frac = 0.85   # approximate axes width fraction of figure width
+    _ax2_h_frac = 2 / 3  # from height_ratios=[1,2]
+    _required_ax2_h = (_fig_w * _ax2_w_frac) * (_y_range / _x_range)  # inches
+    _fig_h = min(max(6., _required_ax2_h / _ax2_h_frac), 8.)   # capped at 8 in (14-inch MacBook); aspect is then adjusted inside the axes
+    fig.set_size_inches(_fig_w, _fig_h)
 
-ax2.set_aspect('equal', adjustable='box')
-ax2.set_ylim(bottom=_bottom_km * 1000, top=_top_km * 1000)  # re-apply after set_aspect
+    ax2.set_aspect('equal', adjustable='box')
+    ax2.set_ylim(bottom=_bottom_km * 1000, top=_top_km * 1000)  # re-apply after set_aspect
 
 # ======================================================================================================================
 # Save and display
