@@ -246,6 +246,45 @@ def _compute_initvals():
     return iv
 
 
+def _make_step():
+    """Sampler selected by `sampler` in the input file: 'Metropolis' (default) or 'DEMetropolisZ'
+    (differential-evolution proposals from the chains' past: much better for correlated parameters,
+    e.g. S / c_horiz; use >= 10-20 chains)."""
+    name = str(globals().get('sampler', 'Metropolis')).lower()
+    if name in ('demetropolisz', 'dez'):
+        print("Sampler: DEMetropolisZ")
+        return pm.DEMetropolisZ()
+    if name == 'metropolis':
+        print("Sampler: Metropolis")
+        return pm.Metropolis()   # no fixed scaling — PyMC auto-tunes per chain
+    raise ValueError(f"Unknown sampler '{name}' (use 'Metropolis' or 'DEMetropolisZ')")
+
+
+def _offset_prior_means():
+    """
+    Prior means of the InSAR offsets c_vert, c_horiz (mm).
+    The kinematic model has zero displacement in the footwall (beyond the fault trace), so the
+    offset should equal the InSAR level there.  Input options (all optional):
+      mu_c_vert, mu_c_horiz : float -> fixed prior mean (default 0)
+                              'auto' -> median of the InSAR data in the footwall window
+      c_ref_window = (y_min, y_max) : footwall window in m along the profile
+                              (default: Y_fault + 1000 m to the end of the profile)
+    """
+    out = []
+    ymin_w, ymax_w = globals().get('c_ref_window', (Y_fault + 1000, np.inf))
+    for name, y, z in (('mu_c_vert', y_insar, z_insar), ('mu_c_horiz', y_insar_short, z_insar_short)):
+        v = globals().get(name, 0.0)
+        if isinstance(v, str) and v.lower() == 'auto':
+            sel = (y > ymin_w) & (y < ymax_w) & np.isfinite(z)
+            if sel.sum() < 10:
+                raise ValueError(f"{name}='auto': fewer than 10 InSAR points in window {ymin_w}-{ymax_w} m")
+            v = float(np.median(np.asarray(z)[sel]))
+            print(f"{name}='auto': median of {sel.sum()} InSAR points in window "
+                  f"[{ymin_w:.0f}, {ymax_w:.0f}] m = {v:.1f} mm")
+        out.append(float(v))
+    return out[0], out[1]
+
+
 def run_inversion():
     initvals = _compute_initvals()
     print(f"Initial values: { {k: f'{v:.1f}' for k, v in initvals.items()} }")
@@ -257,10 +296,24 @@ def run_inversion():
 
         # InSAR reference-level offsets — InSAR data has an arbitrary constant;
         # without these parameters S would absorb both shape and absolute level.
-        _sigma_c_vert  = float(globals().get('sigma_c_vert',  30))
-        _sigma_c_horiz = float(globals().get('sigma_c_horiz', 30))
-        c_vert  = pm.Normal("c_vert",  mu=0, sigma=_sigma_c_vert)
-        c_horiz = pm.Normal("c_horiz", mu=0, sigma=_sigma_c_horiz)
+        # Uniform prior [lo, hi] (mm) if Uc_vert / Uc_horiz are defined in the input file;
+        # otherwise Normal(mu_c_*, sigma_c_*) as before (mu_c_* = number or 'auto', see _offset_prior_means).
+        if 'Uc_vert' in globals():
+            c_vert = pm.Uniform("c_vert", lower=Uc_vert[0], upper=Uc_vert[1])
+            print(f"Offset prior: c_vert ~ U{tuple(Uc_vert)} mm")
+        else:
+            _sigma_c_vert = float(globals().get('sigma_c_vert', 30))
+            _mu_c_vert, _ = _offset_prior_means()
+            c_vert = pm.Normal("c_vert", mu=_mu_c_vert, sigma=_sigma_c_vert)
+            print(f"Offset prior: c_vert ~ N({_mu_c_vert:.1f}, {_sigma_c_vert:.1f}) mm")
+        if 'Uc_horiz' in globals():
+            c_horiz = pm.Uniform("c_horiz", lower=Uc_horiz[0], upper=Uc_horiz[1])
+            print(f"Offset prior: c_horiz ~ U{tuple(Uc_horiz)} mm")
+        else:
+            _sigma_c_horiz = float(globals().get('sigma_c_horiz', 30))
+            _, _mu_c_horiz = _offset_prior_means()
+            c_horiz = pm.Normal("c_horiz", mu=_mu_c_horiz, sigma=_sigma_c_horiz)
+            print(f"Offset prior: c_horiz ~ N({_mu_c_horiz:.1f}, {_sigma_c_horiz:.1f}) mm")
 
         # Stack kinematic parameters into model vector (order must match PARAM_NAMES)
         model_vec = pt.stack([priors[name] for name in PARAM_NAMES])
@@ -289,7 +342,7 @@ def run_inversion():
             tune=nburn,
             chains=chains,
             cores=cores,
-            step=pm.Metropolis(),   # no fixed scaling — PyMC auto-tunes per chain
+            step=_make_step(),
             initvals=initvals,
             progressbar=True,
         )
@@ -302,7 +355,7 @@ def run_inversion():
 def plot_results(trace):
     plt.style.use("seaborn-v0_8-deep")
     az.style.use("default")
-    plt.rcParams["figure.dpi"] = 150
+    plt.rcParams["figure.dpi"] = 100   # screen size: figures must fit a 14-inch MacBook (<= ~12 x 8 in)
     plt.rcParams["savefig.dpi"] = 300
 
     all_vars = PARAM_NAMES + ["c_vert", "c_horiz"]
@@ -341,7 +394,7 @@ def plot_results(trace):
 
     # Model figure formatting ------------------------------------------------------------------------------------------
     plt.rcParams.update({
-        "figure.figsize": (6, 4), "figure.dpi": 150, "savefig.dpi": 300,
+        "figure.figsize": (6, 4), "figure.dpi": 100, "savefig.dpi": 300,
         "font.size": 8, "axes.titlesize": 9, "axes.labelsize": 8,
         "legend.fontsize": 7, "lines.linewidth": 1.2,
         "axes.linewidth": 0.8, "xtick.major.size": 3, "ytick.major.size": 3,
@@ -353,7 +406,7 @@ def plot_results(trace):
     f_vertical   = mu_all[:len(y_vert)]
     f_horizontal = mu_all[len(y_vert):]
 
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 12), sharex=True)
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
 
     # Panel 1: vertical ------------------------------------------------------------------------------------------------
     ax1.set_title("InSAR data vs model predictions")
@@ -365,6 +418,8 @@ def plot_results(trace):
     ax1b.scatter(y_insar, z_insar, s=2, alpha=0.5, color='tab:blue', label="InSAR vertical uplift")
     ax1b.plot(y_vert, f_vertical, color='tab:red', linewidth=1.5, label="Mean model predictions")
     ax1b.set_ylabel("Vertical deformation (mm)")
+    _pad = 0.05 * (np.nanmax(z_insar) - np.nanmin(z_insar))   # same InSAR y-limit rule in the 3 scripts
+    ax1b.set_ylim(np.nanmin(z_insar) - _pad, np.nanmax(z_insar) + _pad)
     ax1b.grid(True, linestyle='--', alpha=0.1)
     ax1b.legend(loc="upper right")
 
@@ -378,11 +433,13 @@ def plot_results(trace):
     ax2b.plot(y_horiz, f_horizontal, color='tab:green', linewidth=1.5, label="Mean model predictions")
     ax2b.grid(True, linestyle='--', alpha=0.1)
     ax2b.set_ylabel("Shortening (mm)")
+    _pad = 0.05 * (np.nanmax(z_insar_short) - np.nanmin(z_insar_short))
+    ax2b.set_ylim(np.nanmin(z_insar_short) - _pad, np.nanmax(z_insar_short) + _pad)
     ax2b.legend(loc="upper right")
 
     # Panel 3: posterior fault geometry --------------------------------------------------------------------------------
     ax3.plot(y_topo, z_topo, 'k-', label='Topography')
-    ax3.set_ylabel("Depth (m)")
+    ax3.set_ylabel("Elevation (m)")
 
     # Extract and filter posterior samples
     samples = {name: trace.posterior[name].values.flatten() for name in PARAM_NAMES}
